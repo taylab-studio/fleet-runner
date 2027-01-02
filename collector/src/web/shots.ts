@@ -14,7 +14,7 @@ import { redact } from "../secrets.js";
 import { shotsSigninProblem, shotsSigninEnv } from "../web-signin.js";
 import { withNetwork } from "../network-shape.js";
 import type { Target } from "../workloads/types.js";
-import { listTargets, fleetOwnedTarget, simctlDevices, acquireLocks, releaseLocks } from "../attached.js";
+import { listTargets, fleetOwnedTarget, simctlDevices, acquireLocks, releaseLocks, admitFor } from "../attached.js";
 import type { Job } from "../executor.js";
 import { resolveCredentials } from "../host/credentials.js";
 import { WEB_SPECS_DIR, listWebProjects, walkFiles, uploadableDebris } from "./web-test.js";
@@ -306,6 +306,10 @@ export async function runWebShots(job: Job) {
 
   let allOk = true;
   try {
+  // These phones were picked by profile, not by selectTargets, so the check it makes is made here.
+  const phones = expanded.flatMap((e): Target[] =>
+    e.target?.kind === "android" && granted?.has(e.target.id) ? [{ id: e.target.id, platform: "android", kind: "device" }] : []);
+  const offline = new Map((await admitFor(job, phones)).refused.map((r) => [r.target.id, r.reason]));
   for (const [i, entry] of expanded.entries()) {
     const profile = entry.profile;
     if (i > 0) await postBeacon(job.job_id, `web:${profile}`, {}).catch(() => {});
@@ -341,6 +345,15 @@ export async function runWebShots(job: Job) {
         error: "skipped: device locked by another job",
       });
       log(`web-shots ${url} (${profile}): skipped (locked)`);
+      continue;
+    }
+    if (entry.target && offline.has(entry.target.id)) {
+      await postResult({
+        job_id: job.job_id, device_id: `web:${profile}`, iter: 0, ok: true,
+        test: { passed: 0, failed: 0, artifacts: [] },
+        error: offline.get(entry.target.id),
+      });
+      log(`web-shots ${url} (${profile}): skipped (no network)`);
       continue;
     }
     const outDir = mkdtempSync(path.join(os.tmpdir(), `shots-${job.job_id}-${profile.replace(/[^a-zA-Z0-9_-]/g, "_")}-`));

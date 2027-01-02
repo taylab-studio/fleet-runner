@@ -299,10 +299,35 @@ manual attention**: a phone left offline, or left in Arabic at the largest
 dynamic type, looks broken rather than configured, and nothing else will tell
 you which.
 
-Restoration is asymmetric on purpose. Wifi is re-enabled unconditionally, since
-a fleet device off the network is broken by definition. **Cellular data is only
+Restoration is asymmetric on purpose. Wifi is re-enabled unconditionally, and
+airplane mode is turned off when it is what keeps Wi-Fi off, since a fleet
+device off the network is broken by definition. **Cellular data is only
 re-enabled when the journal says the executor disabled it**, because turning
 data back on for a device deliberately kept off a metered SIM costs real money.
+
+## A phone is online before a job and after it
+
+A job can change a phone's connection without a network profile: an explorer
+asked to try an app in airplane mode turns it on from the phone's own screen,
+and may not turn it off again. So the host executor looks at every Android
+device a job is given, twice:
+
+- **Before the job**, the device must be connected to something. If it is not,
+  the executor turns airplane mode off and Wi-Fi on and waits up to 30 seconds.
+  A device that still has no network is left out with a row that says why
+  (`skipped: the phone has no network: ...`), and a job with no device left
+  closes as `skipped`. Nothing runs on it.
+- **After the job**, whether it passed, failed or threw, airplane mode and Wi-Fi
+  go back to what they were. If the executor was killed during the job, it does
+  this when it starts again.
+
+A job whose profile is `offline` (`params.network`, or an explore job whose only
+condition is `network:offline`) is not checked first. In a lab that has no
+network at all, set `FLEET_NETWORK_CHECK=off` on the executor; devices are still
+put back after each job.
+
+Airplane mode is switched with `cmd connectivity airplane-mode`, which Android 9
+and later have. On an older phone the skip says to turn it off by hand.
 
 ## Schedules
 

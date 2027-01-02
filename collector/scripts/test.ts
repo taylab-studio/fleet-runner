@@ -243,6 +243,10 @@ if (!(await run(process.execPath, [TSX, "scripts/check-auth.ts"]))) failed = tru
 step("the executor outlives a collector that is away when a job ends");
 if (!(await run(process.execPath, [TSX, "scripts/check-executor-post.ts"]))) failed = true;
 
+// A phone made of three variables, and the real selection, journal and sweep.
+step("no job starts on a phone that is offline by accident, and none leaves one so");
+if (!(await run(process.execPath, [TSX, "scripts/check-network-guard.ts"]))) failed = true;
+
 // --- 5. the collector starts and stops on demand -------------------------
 // Before the smoke run, because if the collector cannot be started from code
 // the smoke run's failure would be a much more confusing way to learn it.

@@ -23,7 +23,7 @@ import { bundledNames } from "./workloads/static.js";
 import type { Target, WorkloadCtx } from "./workloads/types.js";
 import {
   selectTargets, listTargets, acquireLocks, releaseLocks, restoreDevicesOnStartup,
-  reportAttached,
+  reportAttached, guarded,
 } from "./attached.js";
 import { runA11yAudit } from "./host/a11y-audit.js";
 import { runLocaleShots } from "./host/locale-shots.js";
@@ -249,7 +249,8 @@ export async function startExecutor(): Promise<RunningExecutor> {
       }
 
       try {
-        await dispatch(job, LOADED);
+        const claimed = job;
+        await guarded(claimed, () => dispatch(claimed, LOADED));
       } catch (e) {
         if (e instanceof NoTargetsError) {
           // Nothing attached could run it: skipped, not failed. See the class.
