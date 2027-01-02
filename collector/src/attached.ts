@@ -6,7 +6,7 @@
  * selection is answered here and a workload is read somewhere else.
  */
 import os from "node:os";
-import { BASE, exec, log, NAME } from "./fleet-client.js";
+import { BASE, exec, log, NAME, NoTargetsError, postResult } from "./fleet-client.js";
 import {
   type IosDeviceInfo, fleetOwned, SIM_PREFIX, simulatorPlatform, simulatorName,
   isAndroidEmulatorSerial, appleNotReadyReason,
@@ -17,6 +17,7 @@ import { type RokuDevice, rokuTarget, describeRoku, rokuPresenceHere, rokuDevice
 import { evalMatch } from "./match.js";
 import { reservationAllows } from "./reserved.js";
 import { restoreAttached } from "./network-shape.js";
+import { admit, forget, settle, settleLeftBehind } from "./network-guard.js";
 import { restoreAttachedState } from "./device-state.js";
 import { ADB } from "./workloads/device.js";
 import type { Target } from "./workloads/types.js";
@@ -32,10 +33,14 @@ export async function acquireLocks(jobId: string, deviceIds: string[]): Promise<
   });
   if (!res.ok) throw new Error(`locks/acquire -> ${res.status}`);
   const body = (await res.json()) as { granted: string[] };
-  return new Set(body.granted);
+  const granted = new Set(body.granted);
+  forget(jobId, deviceIds.filter((id) => !granted.has(id)));
+  return granted;
 }
 
+/** Give back what a job held, each phone connected the way the job found it: the next job may start at once. */
 export async function releaseLocks(jobId: string) {
+  await settle(jobId);
   await fetch(`${BASE}/locks/release`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -113,6 +118,41 @@ export async function simctlDevices(): Promise<Record<string, { udid: string; na
  * `kind` is a property of how the device is attached rather than of the device.
  */
 export async function selectTargets(job: Job, all: Target[]): Promise<Target[]> {
+  const chosen = await matchTargets(job, all);
+  return running.has(job.job_id) ? connected(job, chosen) : chosen;
+}
+
+/** The job the executor is on. Selection for anything else (a test, a question) touches no phone. */
+const running = new Set<string>();
+
+/** Run a job's handler with its phones checked first and put back after, however it ends. */
+export async function guarded(job: Job, fn: () => Promise<void>): Promise<void> {
+  running.add(job.job_id);
+  try {
+    await fn();
+  } finally {
+    running.delete(job.job_id);
+    await settle(job.job_id);
+  }
+}
+
+/** The chosen phones that have a network. Each one left out gets a row saying why; with none left, so does the job. */
+async function connected(job: Job, chosen: Target[]): Promise<Target[]> {
+  const { ready, refused } = await admitFor(job, chosen);
+  for (const r of refused) {
+    await postResult({ job_id: job.job_id, device_id: r.target.id, iter: 0, ok: true, error: r.reason });
+  }
+  if (ready.length === 0 && refused.length > 0) {
+    throw new NoTargetsError(refused.map((r) => `${r.target.id}: ${r.reason.replace(/^skipped: /, "")}`).join("; "));
+  }
+  return ready;
+}
+
+/** `admit`, holding the lock of an exclusive job on any phone it has to repair. */
+export const admitFor = <T extends Target>(job: Job, targets: T[]) =>
+  admit(job, targets, async (id) => !job.targets?.exclusive || (await acquireLocks(job.job_id, [id])).has(id));
+
+async function matchTargets(job: Job, all: Target[]): Promise<Target[]> {
   const t = job.targets ?? {};
   let out = all;
 
@@ -505,6 +545,7 @@ export async function restoreDevicesOnStartup() {
     const owned: Target[] = [];
     for (const t of attached) if (await fleetOwnedTarget(t, sims)) owned.push(t);
     const repaired = await restoreAttached(owned);
+    repaired.push(...(await settleLeftBehind(owned)).filter((id) => !repaired.includes(id)));
     log(
       repaired.length > 0
         ? `network: repaired ${repaired.length} device(s) left shaped by an earlier run: ${repaired.join(", ")}`

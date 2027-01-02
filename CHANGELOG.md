@@ -23,6 +23,8 @@ a CI job fails when they disagree.
 
 ### Fixed
 
+- **A job no longer leaves a phone offline for the jobs after it.** An explore job turned airplane mode on, said it had turned it off, and the phone stayed offline for six and a half hours while other jobs ran on it and failed. The host executor now puts airplane mode and Wi-Fi back after every job, also one that failed or whose executor was killed. Before a job it checks that each Android phone has a network, repairs one that does not, and skips a phone it cannot repair with the reason. Jobs with the `offline` profile are not checked; `FLEET_NETWORK_CHECK=off` turns the check off in a lab with no network. ([docs](docs/deploy/index.md#a-phone-is-online-before-a-job-and-after-it))
+- **Airplane mode counts as offline.** Android reports Wi-Fi that airplane mode switched off as `3`, not `0`, so the startup repair passed over a phone in airplane mode.
 - **collector**: the site crawl no longer reports sideways scrolling on a page that clips its own width when only artwork runs past the edge. Words or controls cut off that way are still an error, and the finding says so.
 
 ## [0.9.10] — 2026-12-29

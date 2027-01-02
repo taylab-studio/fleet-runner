@@ -126,16 +126,23 @@ type Entry = {
   host?: { pipe: number; scope: string; pf_was_enabled: boolean };
 };
 
-type Journal = { schema: 1; entries: Record<string, Entry> };
+/**
+ * How a phone was connected when a job began, whatever the job goes on to do.
+ * Kept beside the shaping entries and not among them: a profile inside the job
+ * writes and drops its own entry, and this has to outlive that.
+ */
+export type Baseline = { job_id: string; at: string; airplane: boolean | null; wifi: boolean | null };
+
+type Journal = { schema: 1; entries: Record<string, Entry>; jobs: Record<string, Baseline> };
 
 function readJournal(): Journal {
   try {
     const j = JSON.parse(readFileSync(JOURNAL, "utf8")) as Journal;
-    if (j && typeof j === "object" && j.entries) return { schema: 1, entries: j.entries };
+    if (j && typeof j === "object" && j.entries) return { schema: 1, entries: j.entries, jobs: j.jobs ?? {} };
   } catch {
     // No journal, or an unreadable one. Either way there is nothing to recover.
   }
-  return { schema: 1, entries: {} };
+  return { schema: 1, entries: {}, jobs: {} };
 }
 
 function writeJournal(j: Journal) {
@@ -160,19 +167,130 @@ function journalGet(id: string): Entry | undefined {
   return readJournal().entries[id];
 }
 
+export const baselines = {
+  all: (): Record<string, Baseline> => readJournal().jobs,
+  put(id: string, b: Baseline) {
+    const j = readJournal();
+    j.jobs[id] = b;
+    writeJournal(j);
+  },
+  drop(id: string) {
+    const j = readJournal();
+    if (!(id in j.jobs)) return;
+    delete j.jobs[id];
+    writeJournal(j);
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Android
 // ---------------------------------------------------------------------------
 
+type AdbShell = (id: string, args: string[], timeoutMs: number) => Promise<string>;
+
+const realAdbShell: AdbShell = async (id, args, timeout) =>
+  (await exec(ADB, ["-s", id, "shell", ...args], { timeout })).stdout;
+
+let adbShell: AdbShell = realAdbShell;
+
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export let sleep = realSleep;
+
+/** For the tests: a phone made of a few variables, which needs no waiting for. Null puts adb back. */
+export function useAdbShell(fake: AdbShell | null) {
+  adbShell = fake ?? realAdbShell;
+  sleep = fake ? async () => {} : realSleep;
+}
+
 async function androidSetting(id: string, key: string): Promise<string | null> {
   try {
-    const { stdout } = await exec(ADB, ["-s", id, "shell", "settings", "get", "global", key], { timeout: 15_000 });
+    const stdout = await adbShell(id, ["settings", "get", "global", key], 15_000);
     const v = stdout.replace(/\r/g, "").trim();
     return v === "" || v === "null" ? null : v;
   } catch {
     return null;
   }
 }
+
+/**
+ * `wifi_on` is not a yes or no. 0 is off and 1 is on; 2 is on although airplane
+ * mode is, and 3 is off because airplane mode is. Reading only 0 as off is how
+ * a phone in airplane mode passed for a connected one.
+ */
+function wifiIsOn(setting: string | null): boolean | null {
+  if (setting === "1" || setting === "2") return true;
+  if (setting === "0" || setting === "3") return false;
+  return null;
+}
+
+export type Radios = { airplane: boolean | null; wifi: boolean | null };
+
+/** Airplane mode and Wi-Fi as the phone's own settings have them; null where it did not say. */
+export async function readRadios(id: string): Promise<Radios> {
+  const airplane = await androidSetting(id, "airplane_mode_on");
+  return {
+    airplane: airplane === "1" ? true : airplane === "0" ? false : null,
+    wifi: wifiIsOn(await androidSetting(id, "wifi_on")),
+  };
+}
+
+/**
+ * Is the phone connected to anything? Null when it does not say, which is not
+ * "no" -- except in airplane mode with Wi-Fi off, which needs no telling.
+ */
+export async function hasNetwork(id: string): Promise<boolean | null> {
+  try {
+    // Filtered on the phone: the whole dump is thousands of lines.
+    const out = await adbShell(id, ["dumpsys connectivity | grep 'Active default network' || true"], 20_000);
+    const m = /Active default network:\s*(\S+)/.exec(out);
+    if (m) return /^\d+$/.test(m[1]);
+  } catch {
+    // Asked another way below.
+  }
+  const r = await readRadios(id);
+  return r.airplane && r.wifi === false ? false : null;
+}
+
+/** Ask `read` once a second until it answers `want` or the time is up. */
+export async function becomes<T>(read: () => Promise<T>, want: T, withinS: number): Promise<boolean> {
+  for (let s = 0; ; s++) {
+    if ((await read()) === want) return true;
+    if (s >= withinS) return false;
+    await sleep(1000);
+  }
+}
+
+/**
+ * Airplane mode, on or off, read back.
+ *
+ * The connectivity service's own command, which an unrooted shell may use. Not
+ * `settings put global airplane_mode_on`: that changes what the setting says
+ * and leaves the radios as they were, and the broadcast that would tell them is
+ * refused to a shell. A phone too old for the command changes nothing, and the
+ * read-back says so.
+ */
+export async function setAirplane(id: string, on: boolean): Promise<void> {
+  await adbShell(id, ["cmd", "connectivity", "airplane-mode", on ? "enable" : "disable"], 20_000).catch(() => {});
+  if (!(await becomes(async () => (await readRadios(id)).airplane, on, 5))) {
+    throw new Error(
+      `airplane mode would not turn ${on ? "on" : "off"} on ${id}, which did not take the command to change it; ` +
+      "set it by hand in the phone's settings",
+    );
+  }
+}
+
+/** Wi-Fi, on or off, read back. */
+export async function setWifi(id: string, on: boolean): Promise<void> {
+  await adbShell(id, ["svc", "wifi", on ? "enable" : "disable"], 20_000);
+  if (!(await becomes(async () => (await readRadios(id)).wifi, on, 8))) {
+    throw new Error(`Wi-Fi is still ${on ? "off" : "on"} on ${id} after svc wifi ${on ? "enable" : "disable"}; it needs manual repair`);
+  }
+}
+
+/** Attached over adb-tcp: switching its network off would cut the only way back to it. */
+export const overTcp = (id: string): boolean =>
+  /^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(id) || /^[a-z0-9.-]+:\d+$/i.test(id);
 
 /**
  * Take an Android device off the network, and prove it went off.
@@ -189,7 +307,7 @@ async function androidOffline(t: ShapeTarget) {
   // with it, and restore would have nothing to talk to. The phone would then be
   // off the network permanently, with no way back except somebody walking over
   // with a cable. Refuse, and say which cable to plug in.
-  if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(t.id) || /^[a-z0-9.-]+:\d+$/i.test(t.id)) {
+  if (overTcp(t.id)) {
     throw new Error(
       `${t.id} is attached over adb-tcp, and taking it offline would cut this executor's own connection ` +
       "to it with no way to restore -- attach it over USB to run an offline profile",
@@ -204,13 +322,13 @@ async function androidOffline(t: ShapeTarget) {
   // lines must still leave a record that this device may need repair.
   journalPut(t.id, { profile: "offline", applied_at: new Date().toISOString(), android: prior });
 
-  await exec(ADB, ["-s", t.id, "shell", "svc", "wifi", "disable"], { timeout: 20_000 });
+  await adbShell(t.id, ["svc", "wifi", "disable"], 20_000);
   // Cellular: only meaningful on a device with a SIM, a no-op elsewhere.
-  await exec(ADB, ["-s", t.id, "shell", "svc", "data", "disable"], { timeout: 20_000 }).catch(() => {});
+  await adbShell(t.id, ["svc", "data", "disable"], 20_000).catch(() => {});
 
-  await new Promise((r) => setTimeout(r, 1500));
+  await sleep(1500);
   const now = await androidSetting(t.id, "wifi_on");
-  if (now !== "0") {
+  if (wifiIsOn(now) !== false) {
     await androidRestore(t).catch(() => {});
     throw new Error(
       `could not take ${t.id} offline: wifi_on is still ${now ?? "unknown"} after svc wifi disable ` +
@@ -224,32 +342,29 @@ async function androidOffline(t: ShapeTarget) {
  *
  * Wifi is re-enabled unconditionally, because "on the network" is the baseline
  * state of every device in the fleet and one that is off is broken by
- * definition. Cellular data is NOT: re-enabling data on a device an operator
- * deliberately keeps on wifi can put a metered SIM to work overnight, so it is
- * only restored when the journal says WE turned it off.
+ * definition. Airplane mode goes off for the same reason, but only when it is
+ * what keeps Wi-Fi off: a phone somebody keeps in airplane mode with Wi-Fi on
+ * is connected, and stays as it is. Cellular data is NOT re-enabled: doing that
+ * on a device an operator deliberately keeps on wifi can put a metered SIM to
+ * work overnight, so it is only restored when the journal says WE turned it off.
  *
  * Returns true when the device was actually changed (i.e. needed repair).
  */
-async function androidRestore(t: ShapeTarget): Promise<boolean> {
+export async function androidRestore(t: ShapeTarget): Promise<boolean> {
   const entry = journalGet(t.id);
-  const before = await androidSetting(t.id, "wifi_on");
-  const needed = before === "0";
+  const before = await readRadios(t.id);
+  const needed = before.wifi === false;
 
-  if (needed) await exec(ADB, ["-s", t.id, "shell", "svc", "wifi", "enable"], { timeout: 20_000 });
-  if (entry?.android?.data === "1") {
-    await exec(ADB, ["-s", t.id, "shell", "svc", "data", "enable"], { timeout: 20_000 }).catch(() => {});
+  // A throw from either keeps the journal entry: the next startup sweep must
+  // try again rather than forget that this device was left disconnected by us.
+  if (needed && before.airplane) {
+    await setAirplane(t.id, false);
+    // Wi-Fi comes back by itself when it was on before airplane mode was.
+    await becomes(async () => (await readRadios(t.id)).wifi, true, 4);
   }
-
-  if (needed) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const after = await androidSetting(t.id, "wifi_on");
-    if (after !== "1") {
-      // Keep the journal entry: the next startup sweep must try again rather
-      // than forget that this device was left disconnected by us.
-      throw new Error(
-        `${t.id} is still offline after svc wifi enable (wifi_on=${after ?? "unknown"}); it needs manual repair`,
-      );
-    }
+  if (needed && (await readRadios(t.id)).wifi === false) await setWifi(t.id, true);
+  if (entry?.android?.data === "1") {
+    await adbShell(t.id, ["svc", "data", "enable"], 20_000).catch(() => {});
   }
   journalDrop(t.id);
   return needed;
